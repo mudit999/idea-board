@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+
+# Half-written temp files from server.py
+data/*.tmp
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
+# Your ideas: kept on your Mac, never committed
+data/board.json

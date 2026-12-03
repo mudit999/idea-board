@@ -1,0 +1,978 @@
+// ==========================================================
+// Idea Board — vanilla JS
+// ==========================================================
+
+// ---------- Settings you can change ----------
+
+// Colors that sheets can choose from. Add or remove hex codes here.
+const PALETTE = [
+  "#378ADD", // blue
+  "#888780", // gray
+  "#D85A30", // orange
+  "#1D9E75", // green
+  "#7F77DD", // purple
+  "#D4537E", // pink
+  "#BA7517", // amber
+  "#639922", // lime
+  "#E24B4A", // red
+];
+
+// Sheets created the first time the board opens.
+const DEFAULT_SHEETS = [
+  { name: "Idea", color: "#378ADD" },
+  { name: "Scratch pad", color: "#888780" },
+  { name: "Today's pick", color: "#D85A30" },
+  { name: "Shortlisted idea", color: "#1D9E75" },
+];
+
+const API_URL = "/api/board"; // server.py reads and writes data/board.json here
+
+// ---------- State ----------
+// All data lives in one object. render() draws the screen from it.
+
+let state = null; // filled in by init() from the server
+let selectedId = null; // idea currently selected
+let editingId = null; // idea currently being edited
+let menuSheetId = null; // sheet whose ▾ menu is open
+let menuView = "main"; // "main" or "color"
+let renamingSheetId = null; // sheet whose name is being edited on its tab
+let dragSheetId = null; // sheet tab being dragged
+
+// Phone only
+let actionIdeaId = null; // idea whose slide-up menu is open
+let confirmDelete = false; // Delete was tapped once and is waiting for a second tap
+let sheetsOpen = false; // full-screen sheet manager is showing
+let sheetsEditId = null; // sheet expanded in the sheet manager
+
+// The phone layout is used on screens 640px wide or less (same breakpoint as styles.css)
+const phoneQuery = window.matchMedia("(max-width: 640px)");
+const isPhone = () => phoneQuery.matches;
+
+function makeId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function freshState() {
+  const sheets = DEFAULT_SHEETS.map((s) => ({ id: makeId(), name: s.name, color: s.color }));
+  return { sheets, ideas: [], currentSheetId: sheets[0].id };
+}
+
+function isValidBoard(data) {
+  return data && Array.isArray(data.sheets) && data.sheets.length && Array.isArray(data.ideas);
+}
+
+// Load the board from data/board.json (through server.py)
+async function load() {
+  const res = await fetch(API_URL, { cache: "no-store" });
+  if (!res.ok) throw new Error("Server answered " + res.status);
+  const data = await res.json();
+  if (!isValidBoard(data)) return null; // no file yet
+  if (!data.sheets.some((s) => s.id === data.currentSheetId)) {
+    data.currentSheetId = data.sheets[0].id;
+  }
+  return data;
+}
+
+// ---------- Saving ----------
+// Changes are batched for a moment, then written to data/board.json.
+
+let saveTimer = null;
+let saving = false;
+let dirty = false;
+
+function save() {
+  dirty = true;
+  setSaveStatus("saving");
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushSave, 300);
+}
+
+async function flushSave() {
+  if (saving) return; // the running save will pick up new changes
+  saving = true;
+  while (dirty) {
+    dirty = false;
+    try {
+      const res = await fetch(API_URL, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state),
+      });
+      if (!res.ok) throw new Error("Server answered " + res.status);
+    } catch (e) {
+      console.error("Save failed", e);
+      dirty = true;
+      saving = false;
+      setSaveStatus("error");
+      return; // next change will try again
+    }
+  }
+  saving = false;
+  setSaveStatus("saved");
+}
+
+function setSaveStatus(status) {
+  const el = document.getElementById("saveStatus");
+  if (!el) return;
+  el.className = "save-status " + status;
+  el.textContent =
+    status === "saving"
+      ? "Saving…"
+      : status === "saved"
+      ? "Saved"
+      : isPhone()
+      ? "Not saved"
+      : "Not saved: is server.py running?";
+}
+
+// Warn before closing the tab if something hasn't been written yet
+window.addEventListener("beforeunload", (e) => {
+  if (dirty || saving) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+// ---------- Helpers ----------
+
+const $ = (id) => document.getElementById(id);
+
+function getSheet(id) {
+  return state.sheets.find((s) => s.id === id);
+}
+
+function ideasOn(sheetId) {
+  return state.ideas.filter((i) => i.sheetId === sheetId);
+}
+
+function colorOwner(color, exceptSheetId) {
+  return state.sheets.find(
+    (s) => s.id !== exceptSheetId && s.color.toLowerCase() === color.toLowerCase()
+  );
+}
+
+function freeColors() {
+  return PALETTE.filter((c) => !colorOwner(c));
+}
+
+let hintTimer;
+function hint(text) {
+  if (isPhone()) return toast(text);
+  const el = $("hint");
+  el.textContent = text;
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => {
+    el.textContent = "Click a cell to move it. Double-click to edit.";
+  }, 2000);
+}
+
+// Phone: short message that pops up above the tabs
+let toastTimer;
+function toast(text) {
+  const box = $("toast");
+  box.textContent = text;
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (box.hidden = true), 2000);
+}
+
+function colorDot(color, className = "tab-color") {
+  const dot = el("span", { className });
+  dot.style.background = color;
+  return dot;
+}
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  for (const child of [].concat(children)) {
+    if (child == null) continue;
+    node.append(child);
+  }
+  return node;
+}
+
+// ---------- Actions ----------
+
+function addIdea(text) {
+  state.ideas.push({ id: makeId(), text, sheetId: state.currentSheetId, wrap: false });
+  save();
+  render();
+  const rows = $("rows");
+  rows.scrollTop = rows.scrollHeight; // show the idea you just added
+}
+
+function moveIdea(ideaId, toSheetId) {
+  const idea = state.ideas.find((i) => i.id === ideaId);
+  if (!idea || idea.sheetId === toSheetId) return;
+  idea.sheetId = toSheetId;
+  selectedId = null;
+  save();
+  hint("Moved to " + getSheet(toSheetId).name);
+  render();
+}
+
+function deleteIdea(ideaId) {
+  state.ideas = state.ideas.filter((i) => i.id !== ideaId);
+  selectedId = null;
+  save();
+  render();
+}
+
+function toggleWrap(ideaId) {
+  const idea = state.ideas.find((i) => i.id === ideaId);
+  if (!idea) return;
+  idea.wrap = !idea.wrap;
+  save();
+  render();
+}
+
+function toggleWrapAll() {
+  const list = ideasOn(state.currentSheetId);
+  if (!list.length) return;
+  const value = !list.every((i) => i.wrap);
+  list.forEach((i) => (i.wrap = value));
+  save();
+  render();
+}
+
+function switchSheet(sheetId) {
+  state.currentSheetId = sheetId;
+  selectedId = null;
+  editingId = null;
+  save();
+  render();
+}
+
+function setSheetColor(sheetId, color) {
+  const owner = colorOwner(color, sheetId);
+  if (owner) {
+    hint(`That color is used by "${owner.name}"`);
+    return;
+  }
+  getSheet(sheetId).color = color;
+  save();
+  hint("Color updated");
+  render();
+}
+
+function renameSheet(sheetId, name) {
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  getSheet(sheetId).name = trimmed;
+  save();
+  render();
+}
+
+function addSheet() {
+  const free = freeColors();
+  if (!free.length) {
+    hint("No colors left. Add more to PALETTE in app.js.");
+    return;
+  }
+  const sheet = { id: makeId(), name: "Sheet " + (state.sheets.length + 1), color: free[0] };
+  state.sheets.push(sheet);
+  state.currentSheetId = sheet.id;
+  selectedId = null;
+  save();
+  render();
+}
+
+function deleteSheet(sheetId) {
+  if (state.sheets.length <= 1) return;
+  if (ideasOn(sheetId).length) {
+    hint("Move or delete this sheet's ideas first");
+    return;
+  }
+  state.sheets = state.sheets.filter((s) => s.id !== sheetId);
+  if (state.currentSheetId === sheetId) state.currentSheetId = state.sheets[0].id;
+  closeMenu();
+  save();
+  render();
+}
+
+// Move sheet `dragId` so it sits before or after sheet `targetId`.
+function reorderSheet(dragId, targetId, after) {
+  if (dragId === targetId) return;
+  const sheets = state.sheets;
+  const from = sheets.findIndex((s) => s.id === dragId);
+  const [moved] = sheets.splice(from, 1);
+  let to = sheets.findIndex((s) => s.id === targetId);
+  if (after) to += 1;
+  sheets.splice(to, 0, moved);
+  save();
+  render();
+}
+
+function closeMenu() {
+  menuSheetId = null;
+  menuView = "main";
+}
+
+// ---------- Rendering ----------
+
+function render() {
+  if (!state) return; // board not loaded yet
+  renderRows();
+  renderToolbar();
+  renderTabs();
+  renderActionSheet();
+  renderSheetsScreen();
+}
+
+function renderRows() {
+  const rows = $("rows");
+  rows.innerHTML = "";
+  const list = ideasOn(state.currentSheetId);
+
+  if (!list.length) {
+    rows.append(el("div", { className: "empty", textContent: "No ideas on this sheet yet" }));
+    return;
+  }
+
+  list.forEach((idea, index) => {
+    const sheet = getSheet(idea.sheetId);
+    const isSelected = idea.id === selectedId;
+    const isEditing = idea.id === editingId;
+
+    const cell = el("div", {
+      className: "cell " + (idea.wrap || isEditing ? "wrap" : "clip") + (isSelected ? " selected" : ""),
+      title: idea.wrap ? "" : idea.text,
+    });
+    cell.style.borderLeftColor = sheet.color;
+
+    if (isEditing) {
+      const area = el("textarea", { value: idea.text, rows: 1 });
+      const grow = () => {
+        area.style.height = "auto";
+        area.style.height = area.scrollHeight + "px";
+      };
+      let done = false;
+      const finish = (keep) => {
+        if (done) return;
+        done = true;
+        const text = area.value.trim();
+        if (keep && text) idea.text = text;
+        editingId = null;
+        save();
+        render();
+      };
+      area.addEventListener("input", grow);
+      area.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          finish(false);
+        }
+      });
+      area.addEventListener("blur", () => finish(true));
+      cell.append(area);
+      requestAnimationFrame(() => {
+        grow();
+        area.focus();
+        area.setSelectionRange(area.value.length, area.value.length);
+      });
+    } else {
+      cell.textContent = idea.text;
+      cell.addEventListener("click", () => {
+        if (isPhone()) return openActions(idea.id);
+        selectedId = isSelected ? null : idea.id;
+        render();
+      });
+      cell.addEventListener("dblclick", () => {
+        if (isPhone()) return;
+        selectedId = idea.id;
+        editingId = idea.id;
+        render();
+      });
+    }
+
+    const dots = el("div", { className: "move-dots" });
+    if (isSelected && !isEditing) {
+      state.sheets.forEach((s) => {
+        const isHere = s.id === idea.sheetId;
+        const dot = el("button", {
+          className: "dot" + (isHere ? " current" : ""),
+          title: isHere ? "Here now: " + s.name : "Move to " + s.name,
+        });
+        dot.style.background = s.color;
+        if (!isHere) dot.addEventListener("click", () => moveIdea(idea.id, s.id));
+        dots.append(dot);
+      });
+    }
+
+    rows.append(
+      el("div", { className: "row" }, [
+        el("div", { className: "num", textContent: index + 1 }),
+        cell,
+        dots,
+      ])
+    );
+  });
+}
+
+// One wrap button: acts on the selected cell, or on the whole sheet if nothing is selected.
+function renderToolbar() {
+  const btn = $("wrapBtn");
+  const selected = state.ideas.find((i) => i.id === selectedId);
+  let wrapped, label, title;
+  if (selected) {
+    wrapped = selected.wrap;
+    label = wrapped ? "Unwrap text" : "Wrap text";
+    title = wrapped ? "Put the selected cell back on one line" : "Wrap the selected cell onto more lines";
+  } else {
+    const list = ideasOn(state.currentSheetId);
+    wrapped = list.length > 0 && list.every((i) => i.wrap);
+    label = wrapped ? "Unwrap sheet" : "Wrap sheet";
+    title = wrapped ? "Put every cell on this sheet back on one line" : "Wrap every cell on this sheet";
+  }
+  btn.classList.toggle("active", wrapped);
+  btn.title = title;
+  $("wrapLabel").textContent = label;
+
+  // Phone: the top bar shows which sheet you're on
+  const current = getSheet(state.currentSheetId);
+  const sheetTitle = $("sheetTitle");
+  sheetTitle.innerHTML = "";
+  sheetTitle.append(colorDot(current.color), el("span", { className: "name", textContent: current.name }));
+  $("addInput").placeholder = isPhone() ? "Add an idea" : "Type a new idea and press Enter";
+}
+
+function renderTabs() {
+  const tabs = $("tabs");
+  tabs.innerHTML = "";
+
+  state.sheets.forEach((sheet) => {
+    const isActive = sheet.id === state.currentSheetId;
+    const isRenaming = sheet.id === renamingSheetId;
+
+    const tab = el("div", { className: "tab" + (isActive ? " active" : "") });
+    tab.dataset.id = sheet.id;
+    if (!isPhone()) tab.style.borderTopColor = isActive ? sheet.color : "transparent";
+    tab.append(colorDot(sheet.color));
+
+    // Name: plain text, or an input while renaming
+    if (isRenaming) {
+      const input = el("input", { className: "tab-rename", value: sheet.name });
+      let done = false;
+      const finish = (keep) => {
+        if (done) return;
+        done = true;
+        if (keep) renameSheet(sheet.id, input.value);
+        renamingSheetId = null;
+        render();
+      };
+      input.addEventListener("click", (e) => e.stopPropagation());
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") finish(true);
+        else if (e.key === "Escape") finish(false);
+      });
+      input.addEventListener("blur", () => finish(true));
+      tab.append(input);
+      requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+    } else {
+      tab.append(el("span", { textContent: sheet.name }));
+    }
+
+    tab.append(el("span", { className: "tab-count", textContent: ideasOn(sheet.id).length }));
+
+    // ▾ button that opens the sheet menu
+    const caret = el("button", { className: "tab-caret", textContent: "▾", title: "Sheet options" });
+    caret.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (menuSheetId === sheet.id) closeMenu();
+      else {
+        menuSheetId = sheet.id;
+        menuView = "main";
+      }
+      render();
+    });
+    tab.append(caret);
+
+    if (menuSheetId === sheet.id) tab.append(buildMenu(sheet));
+
+    tab.addEventListener("click", () => {
+      if (longPressed) {
+        longPressed = false; // this click ends a long-press; don't switch sheets
+        return;
+      }
+      if (!isActive) switchSheet(sheet.id);
+    });
+    tab.addEventListener("dblclick", () => {
+      if (isPhone()) return;
+      renamingSheetId = sheet.id;
+      closeMenu();
+      render();
+    });
+
+    // Phone: long-press a tab to open the sheet manager
+    tab.addEventListener("pointerdown", () => {
+      if (!isPhone()) return;
+      longPressed = false;
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(() => {
+        longPressed = true;
+        openSheets(sheet.id);
+      }, 500);
+    });
+    ["pointerup", "pointerleave", "pointercancel"].forEach((type) =>
+      tab.addEventListener(type, () => clearTimeout(pressTimer))
+    );
+    tab.addEventListener("contextmenu", (e) => {
+      if (isPhone()) e.preventDefault();
+    });
+
+    // Drag and drop to reorder (desktop; the phone reorders in the sheet manager)
+    tab.draggable = !isRenaming && !isPhone();
+    tab.addEventListener("dragstart", (e) => {
+      dragSheetId = sheet.id;
+      closeMenu();
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", sheet.id);
+      tab.classList.add("dragging");
+    });
+    tab.addEventListener("dragend", () => {
+      dragSheetId = null;
+      clearDropMarks();
+      tab.classList.remove("dragging");
+    });
+    tab.addEventListener("dragover", (e) => {
+      if (!dragSheetId || dragSheetId === sheet.id) return;
+      e.preventDefault();
+      const after = isAfter(e, tab);
+      clearDropMarks();
+      tab.classList.add(after ? "drop-after" : "drop-before");
+    });
+    tab.addEventListener("dragleave", () => tab.classList.remove("drop-before", "drop-after"));
+    tab.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const id = dragSheetId;
+      dragSheetId = null;
+      clearDropMarks();
+      if (id) reorderSheet(id, sheet.id, isAfter(e, tab));
+    });
+
+    tabs.append(tab);
+  });
+
+  const hasFree = freeColors().length > 0;
+  const add = el("div", {
+    className: "tab add" + (hasFree ? "" : " disabled"),
+    textContent: "+",
+    title: hasFree ? "Add a sheet" : "No colors left for a new sheet",
+  });
+  add.addEventListener("click", addSheet);
+  tabs.append(add);
+}
+
+function isAfter(e, tab) {
+  const box = tab.getBoundingClientRect();
+  return e.clientX > box.left + box.width / 2;
+}
+
+function clearDropMarks() {
+  document.querySelectorAll(".drop-before, .drop-after").forEach((t) =>
+    t.classList.remove("drop-before", "drop-after")
+  );
+}
+
+// The dropdown that opens from a tab's ▾ button
+function buildMenu(sheet) {
+  const menu = el("div", { className: "menu" });
+  menu.addEventListener("click", (e) => e.stopPropagation());
+  menu.addEventListener("dblclick", (e) => e.stopPropagation());
+  menu.addEventListener("mousedown", (e) => e.stopPropagation());
+
+  const item = (label, onClick, extra = "") => {
+    const b = el("button", { className: "menu-item " + extra, textContent: label });
+    b.addEventListener("click", onClick);
+    return b;
+  };
+
+  if (menuView === "color") {
+    menu.append(item("‹ Back", () => { menuView = "main"; render(); }, "muted"));
+    menu.append(swatchGrid(sheet, closeMenu));
+    return menu;
+  }
+
+  menu.append(
+    item("Rename", () => {
+      closeMenu();
+      renamingSheetId = sheet.id;
+      render();
+    }),
+    item("Change color  ›", () => {
+      menuView = "color";
+      render();
+    })
+  );
+
+  if (state.sheets.length > 1) {
+    const count = ideasOn(sheet.id).length;
+    menu.append(
+      el("div", { className: "menu-sep" }),
+      item(
+        "Delete",
+        () => {
+          if (count) {
+            hint(`Move or delete the ${count} idea${count > 1 ? "s" : ""} on this sheet first`);
+            closeMenu();
+            render();
+            return;
+          }
+          deleteSheet(sheet.id);
+        },
+        "danger"
+      )
+    );
+  }
+  return menu;
+}
+
+// Color swatches for a sheet. Colors used by other sheets are crossed out.
+function swatchGrid(sheet, beforeChange = () => {}) {
+  const grid = el("div", { className: "swatch-grid" });
+  PALETTE.forEach((color) => {
+    const owner = colorOwner(color, sheet.id);
+    const isCurrent = color.toLowerCase() === sheet.color.toLowerCase();
+    const sw = el("button", {
+      className: "swatch" + (isCurrent ? " current" : "") + (owner ? " used" : ""),
+      title: owner ? `Used by ${owner.name}` : isCurrent ? "Current color" : "Use this color",
+    });
+    sw.style.background = color;
+    sw.addEventListener("click", () => {
+      if (owner) return hint(`That color is used by "${owner.name}"`);
+      if (isCurrent) return;
+      beforeChange();
+      setSheetColor(sheet.id, color);
+    });
+    grid.append(sw);
+  });
+  return grid;
+}
+
+// ---------- Phone: slide-up menu for one idea ----------
+
+let pressTimer = null; // long-press timer on a sheet tab
+let longPressed = false;
+
+function openActions(ideaId) {
+  actionIdeaId = ideaId;
+  selectedId = ideaId;
+  confirmDelete = false;
+  render();
+}
+
+function closeActions() {
+  actionIdeaId = null;
+  selectedId = null;
+  confirmDelete = false;
+  render();
+}
+
+function renderActionSheet() {
+  const root = $("actionSheet");
+  root.innerHTML = "";
+  const idea = isPhone() && state.ideas.find((i) => i.id === actionIdeaId);
+  root.hidden = !idea;
+  if (!idea) return;
+
+  const panel = el("div", { className: "as-panel" });
+  panel.addEventListener("click", (e) => e.stopPropagation());
+  panel.append(el("div", { className: "as-grip" }), el("div", { className: "as-text", textContent: idea.text }));
+
+  const others = state.sheets.filter((s) => s.id !== idea.sheetId);
+  if (others.length) {
+    const chips = el("div", { className: "as-chips" });
+    others.forEach((s) => {
+      const chip = el("button", { className: "chip" }, [colorDot(s.color, "chip-dot"), s.name]);
+      chip.addEventListener("click", () => {
+        actionIdeaId = null;
+        confirmDelete = false;
+        moveIdea(idea.id, s.id);
+      });
+      chips.append(chip);
+    });
+    panel.append(el("div", { className: "as-label", textContent: "Move to" }), chips);
+  }
+
+  const action = (icon, label, onClick, extra = "") => {
+    const b = el("button", { className: "as-item " + extra }, [
+      el("span", { className: "as-icon", textContent: icon }),
+      label,
+    ]);
+    b.addEventListener("click", onClick);
+    return b;
+  };
+
+  panel.append(
+    action("✎", "Edit", () => {
+      actionIdeaId = null;
+      selectedId = idea.id;
+      editingId = idea.id;
+      render();
+      // Focus right away, inside the tap, so the phone keyboard opens
+      const area = document.querySelector(".cell textarea");
+      if (area) area.focus();
+    }),
+    action("↵", idea.wrap ? "Unwrap text" : "Wrap text", () => toggleWrap(idea.id)),
+    action(
+      "🗑",
+      confirmDelete ? "Tap again to delete" : "Delete",
+      () => {
+        if (!confirmDelete) {
+          confirmDelete = true;
+          return render();
+        }
+        actionIdeaId = null;
+        confirmDelete = false;
+        deleteIdea(idea.id);
+      },
+      "danger" + (confirmDelete ? " confirm" : "")
+    )
+  );
+
+  root.append(panel);
+}
+
+// ---------- Phone: full-screen sheet manager ----------
+
+function openSheets(sheetId = null) {
+  sheetsOpen = true;
+  sheetsEditId = sheetId;
+  actionIdeaId = null;
+  render();
+}
+
+function closeSheets() {
+  sheetsOpen = false;
+  sheetsEditId = null;
+  render();
+}
+
+function renderSheetsScreen() {
+  const root = $("sheetsScreen");
+  root.innerHTML = "";
+  root.hidden = !(sheetsOpen && isPhone());
+  if (root.hidden) return;
+
+  const back = el("button", { className: "icon-btn", textContent: "‹", title: "Back to ideas" });
+  back.setAttribute("aria-label", "Back to ideas");
+  back.addEventListener("click", closeSheets);
+  const hasFree = freeColors().length > 0;
+  const add = el("button", {
+    className: "icon-btn" + (hasFree ? "" : " disabled"),
+    textContent: "+",
+    title: "Add a sheet",
+  });
+  add.setAttribute("aria-label", "Add a sheet");
+  add.addEventListener("click", () => {
+    if (!hasFree) return hint("No colors left. Add more to PALETTE in app.js.");
+    addSheet();
+    sheetsEditId = state.currentSheetId; // the new sheet: open it for renaming
+    render();
+  });
+  root.append(el("div", { className: "ss-bar" }, [back, el("span", { className: "ss-title", textContent: "Sheets" }), add]));
+
+  const list = el("div", { className: "ss-list" });
+  state.sheets.forEach((sheet) => {
+    const isOpen = sheet.id === sheetsEditId;
+    const row = el("div", {
+      className: "ss-row" + (sheet.id === state.currentSheetId ? " current" : ""),
+    });
+    row.dataset.id = sheet.id;
+
+    const grip = el("span", { className: "ss-grip", textContent: "⠿", title: "Drag to reorder" });
+    grip.addEventListener("pointerdown", (e) => startRowDrag(e, row, list));
+    grip.addEventListener("click", (e) => e.stopPropagation());
+
+    const name = el("span", { className: "ss-name", textContent: sheet.name });
+    const main = el("div", { className: "ss-main" }, [
+      grip,
+      colorDot(sheet.color),
+      name,
+      el("span", { className: "ss-count", textContent: ideasOn(sheet.id).length }),
+      el("span", { className: "ss-chevron", textContent: isOpen ? "▴" : "▾" }),
+    ]);
+    main.addEventListener("click", () => {
+      sheetsEditId = isOpen ? null : sheet.id;
+      render();
+    });
+    row.append(main);
+
+    if (isOpen) row.append(sheetEditor(sheet, name));
+    list.append(row);
+  });
+  root.append(list);
+  root.append(
+    el("div", {
+      className: "ss-note",
+      textContent: "Tap a sheet to rename, recolor or delete it. Drag ⠿ to reorder.",
+    })
+  );
+}
+
+// Rename, color and delete controls under an expanded sheet
+function sheetEditor(sheet, nameLabel) {
+  const input = el("input", { className: "ss-input", value: sheet.name, enterKeyHint: "done" });
+  input.setAttribute("aria-label", "Sheet name");
+  // Save the name as you type, without redrawing this screen (that would close the keyboard)
+  input.addEventListener("input", () => {
+    const trimmed = input.value.trim();
+    if (!trimmed) return;
+    sheet.name = trimmed;
+    nameLabel.textContent = trimmed;
+    save();
+    renderTabs();
+    renderToolbar();
+  });
+  input.addEventListener("blur", () => (input.value = sheet.name));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") input.blur();
+  });
+
+  const open = el("button", { className: "tool-btn", textContent: "Open sheet" });
+  open.addEventListener("click", () => {
+    switchSheet(sheet.id);
+    closeSheets();
+  });
+  const buttons = [open];
+
+  if (state.sheets.length > 1) {
+    const del = el("button", { className: "tool-btn danger", textContent: "Delete sheet" });
+    del.addEventListener("click", () => {
+      const count = ideasOn(sheet.id).length;
+      if (count) return hint(`Move or delete the ${count} idea${count > 1 ? "s" : ""} on this sheet first`);
+      sheetsEditId = null;
+      deleteSheet(sheet.id);
+    });
+    buttons.push(del);
+  }
+
+  return el("div", { className: "ss-editor" }, [
+    input,
+    swatchGrid(sheet),
+    el("div", { className: "ss-actions" }, buttons),
+  ]);
+}
+
+// Drag a sheet row by its ⠿ handle; the new order is saved when you let go
+function startRowDrag(e, row, list) {
+  e.preventDefault();
+  row.classList.add("dragging");
+
+  const move = (ev) => {
+    const others = [...list.querySelectorAll(".ss-row")].filter((r) => r !== row);
+    const before = others.find((r) => {
+      const box = r.getBoundingClientRect();
+      return ev.clientY < box.top + box.height / 2;
+    });
+    if (before) {
+      if (row.nextElementSibling !== before) list.insertBefore(row, before);
+    } else if (list.lastElementChild !== row) {
+      list.append(row);
+    }
+  };
+  // Listen on the whole window: moving the row in the page would otherwise lose the finger
+  const end = (ev) => {
+    if (ev.type === "pointerup") move(ev); // place it where the finger lifted
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    row.classList.remove("dragging");
+    const order = [...list.querySelectorAll(".ss-row")].map((r) => r.dataset.id);
+    const changed = order.some((id, i) => state.sheets[i].id !== id);
+    if (changed) {
+      state.sheets.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+      save();
+    }
+    render();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+}
+
+// ---------- Wiring ----------
+
+$("actionSheet").addEventListener("click", closeActions); // tap outside the menu to close it
+$("sheetsBtn").addEventListener("click", () => state && openSheets());
+
+// Switching between phone and desktop layout (rotating, resizing the window)
+phoneQuery.addEventListener("change", () => {
+  actionIdeaId = null;
+  sheetsOpen = false;
+  selectedId = null;
+  closeMenu();
+  render();
+});
+
+$("addInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && state) {
+    const text = e.target.value.trim();
+    if (!text) return;
+    addIdea(text);
+    e.target.value = "";
+  }
+});
+
+$("wrapBtn").addEventListener("click", () => {
+  if (!state) return;
+  if (selectedId) toggleWrap(selectedId);
+  else if (ideasOn(state.currentSheetId).length) toggleWrapAll();
+  else hint("Add an idea first");
+});
+
+$("deleteBtn").addEventListener("click", () => {
+  if (!selectedId) return hint("Select a cell first");
+  deleteIdea(selectedId);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !editingId && !renamingSheetId) {
+    selectedId = null;
+    actionIdeaId = null;
+    sheetsOpen = false;
+    closeMenu();
+    render();
+  }
+});
+
+// Clicking anywhere outside an open menu closes it
+document.addEventListener("click", () => {
+  if (menuSheetId) {
+    closeMenu();
+    render();
+  }
+});
+
+// ---------- Start ----------
+
+async function init() {
+  try {
+    state = await load();
+    if (!state) {
+      state = freshState();
+      save(); // create data/board.json with the default sheets
+    } else {
+      setSaveStatus("saved");
+    }
+    render();
+  } catch (e) {
+    console.error(e);
+    $("rows").innerHTML = "";
+    $("rows").append(
+      el("div", {
+        className: "empty error",
+        textContent:
+          "Couldn't load your board. Start the app with \"python3 server.py\" (or double-click Start Idea Board.command) and open http://localhost:8000.",
+      })
+    );
+  }
+}
+
+init();

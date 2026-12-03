@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Idea Board</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="board">
+    <header class="toolbar">
+      <span class="logo desktop-only">💡 Idea Board</span>
+      <span id="sheetTitle" class="sheet-title phone-only"></span>
+      <button id="wrapBtn" class="tool-btn">↵ <span id="wrapLabel">Wrap text</span></button>
+      <button id="deleteBtn" class="tool-btn danger desktop-only" title="Delete the selected idea">🗑 Delete</button>
+      <button id="sheetsBtn" class="tool-btn phone-only" title="Manage sheets" aria-label="Manage sheets">☰</button>
+      <span id="hint" class="hint desktop-only">Click a cell to move it. Double-click to edit.</span>
+      <span id="saveStatus" class="save-status"></span>
+    </header>
+
+    <div class="grid">
+      <div class="row head">
+        <div class="num"></div>
+        <div>Idea</div>
+        <div>Move to</div>
+      </div>
+      <div id="rows"></div>
+      <div class="row add-row">
+        <div class="num">+</div>
+        <div><input id="addInput" type="text" placeholder="Type a new idea and press Enter" autocomplete="off" enterkeyhint="done"></div>
+        <div></div>
+      </div>
+    </div>
+
+    <nav id="tabs" class="tabs"></nav>
+
+    <!-- Phone only: full-screen list for managing sheets -->
+    <div id="sheetsScreen" class="sheets-screen" hidden></div>
+  </div>
+
+  <!-- Phone only: menu that slides up when you tap an idea -->
+  <div id="actionSheet" class="action-sheet" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
