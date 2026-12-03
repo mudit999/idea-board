@@ -1,0 +1,9 @@
+// Cloudflare settings: publish only the public/ folder as a static website.
+// Cloudflare reads this on every push to main and deploys the site.
+{
+  "name": "idea-board",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public"
+  }
+}

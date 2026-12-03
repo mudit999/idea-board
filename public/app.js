@@ -289,9 +289,12 @@ async function signIn(e) {
   btn.disabled = false;
   btn.textContent = "Sign in";
   if (error) {
-    $("signInError").textContent = navigator.onLine
+    console.error("Sign-in failed", error);
+    $("signInError").textContent = !navigator.onLine
+      ? "You're offline. Connect to sign in."
+      : error.code === "invalid_credentials"
       ? "That email and password didn't match. Try again."
-      : "You're offline. Connect to sign in.";
+      : "Couldn't sign in: " + (error.message || "unknown error") + (error.status ? ` (${error.status})` : "");
     return;
   }
   // onAuthStateChange takes it from here
