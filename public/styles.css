@@ -452,3 +452,76 @@ button, .cell, .tab { -webkit-tap-highlight-color: transparent; }
   .tab-caret { display: none; }
   .tab.add { font-size: 18px; padding: 4px 14px; }
 }
+
+/* ==========================================================
+   Sign-in screen and account
+   ========================================================== */
+
+.signin {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: #f3f2ee;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.signin[hidden] { display: none; }
+.signin-card {
+  width: 100%;
+  max-width: 360px;
+  background: #fff;
+  border: 1px solid #dcdad3;
+  border-radius: 12px;
+  padding: 28px 24px;
+  text-align: center;
+}
+.signin-logo { font-size: 32px; }
+.signin h1 { font-size: 20px; margin: 6px 0 4px; }
+.signin-form { display: flex; flex-direction: column; gap: 10px; }
+.signin-form[hidden] { display: none; }
+.signin-form p { margin: 4px 0 6px; color: #5f5e5a; font-size: 14px; line-height: 1.5; }
+.signin-form input {
+  font: inherit;
+  font-size: 16px; /* 16px stops iPhone from zooming in */
+  padding: 10px 12px;
+  border: 1px solid #cfcdc5;
+  border-radius: 8px;
+  outline: none;
+  text-align: center;
+}
+.signin-form input:focus { border-color: #378add; }
+.primary-btn {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: #1f1f1f;
+  color: #fff;
+  cursor: pointer;
+}
+.primary-btn:disabled { opacity: 0.6; cursor: default; }
+.link-btn {
+  font: inherit;
+  font-size: 13px;
+  color: #185fa5;
+  background: none;
+  border: none;
+  padding: 4px;
+  cursor: pointer;
+}
+.signin-error { color: #a32d2d; font-size: 13px; min-height: 1em; margin: 10px 0 0; }
+.save-status.offline { color: #854f0b; }
+.ss-account {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #ecebe6;
+}
+.ss-account span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

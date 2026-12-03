@@ -4,6 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Idea Board</title>
+  <meta name="theme-color" content="#ffffff">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Idea Board">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -16,6 +23,7 @@
       <button id="sheetsBtn" class="tool-btn phone-only" title="Manage sheets" aria-label="Manage sheets">☰</button>
       <span id="hint" class="hint desktop-only">Click a cell to move it. Double-click to edit.</span>
       <span id="saveStatus" class="save-status"></span>
+      <button id="signOutBtn" class="tool-btn desktop-only">Sign out</button>
     </header>
 
     <div class="grid">
@@ -42,6 +50,23 @@
   <div id="actionSheet" class="action-sheet" hidden></div>
   <div id="toast" class="toast" hidden></div>
 
+  <!-- Sign-in: your email and password (the account you made in Supabase) -->
+  <div id="signIn" class="signin" hidden>
+    <div class="signin-card">
+      <div class="signin-logo">💡</div>
+      <h1>Idea Board</h1>
+      <form id="signInForm" class="signin-form">
+        <p>Sign in to see your ideas.</p>
+        <input id="emailInput" type="email" autocomplete="username" placeholder="Email" required>
+        <input id="passwordInput" type="password" autocomplete="current-password" placeholder="Password" required>
+        <button id="signInBtn" class="primary-btn" type="submit">Sign in</button>
+      </form>
+      <p id="signInError" class="signin-error" role="alert"></p>
+    </div>
+  </div>
+
+  <!-- Supabase's code, for saving your board online -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

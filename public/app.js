@@ -25,12 +25,17 @@ const DEFAULT_SHEETS = [
   { name: "Shortlisted idea", color: "#1D9E75" },
 ];
 
-const API_URL = "/api/board"; // server.py reads and writes data/board.json here
+// Your Supabase project. The publishable key is meant to be public:
+// your data is protected by your sign-in and the rules in supabase/setup.sql.
+const SUPABASE_URL = "https://bnvdyuqitjkkxzxhfemw.supabase.co";
+const SUPABASE_KEY = "sb_publishable_-WNUzKBr-q-tpBvazub8KQ_3ngzWYsj";
+
+const LOCAL_KEY = "ideaBoard.cache"; // copy of the board kept on this device
 
 // ---------- State ----------
 // All data lives in one object. render() draws the screen from it.
 
-let state = null; // filled in by init() from the server
+let state = null; // the board: loaded from this device and Supabase after you sign in
 let selectedId = null; // idea currently selected
 let editingId = null; // idea currently being edited
 let menuSheetId = null; // sheet whose ▾ menu is open
@@ -61,50 +66,88 @@ function isValidBoard(data) {
   return data && Array.isArray(data.sheets) && data.sheets.length && Array.isArray(data.ideas);
 }
 
-// Load the board from data/board.json (through server.py)
-async function load() {
-  const res = await fetch(API_URL, { cache: "no-store" });
-  if (!res.ok) throw new Error("Server answered " + res.status);
-  const data = await res.json();
-  if (!isValidBoard(data)) return null; // no file yet
-  if (!data.sheets.some((s) => s.id === data.currentSheetId)) {
-    data.currentSheetId = data.sheets[0].id;
-  }
-  return data;
-}
+// ---------- Saving to Supabase ----------
+// Every change is kept on this device right away, then sent to Supabase a moment later.
+// The board row has a version number. A save only goes through if nobody else saved
+// since we last loaded it, so two devices can't silently overwrite each other.
 
-// ---------- Saving ----------
-// Changes are batched for a moment, then written to data/board.json.
+let db = null; // Supabase client
+let user = null; // signed-in person
+let remoteVersion = 0; // version of the board in Supabase that we're editing; 0 = no board there yet
 
 let saveTimer = null;
+let retryTimer = null;
 let saving = false;
-let dirty = false;
+let dirty = false; // changes not yet in Supabase
+
+function cacheLocal() {
+  if (!user || !state) return;
+  localStorage.setItem(
+    LOCAL_KEY,
+    JSON.stringify({ userId: user.id, board: state, version: remoteVersion, pending: dirty })
+  );
+}
+
+function readLocal() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(LOCAL_KEY));
+    return cached && isValidBoard(cached.board) ? cached : null;
+  } catch {
+    return null;
+  }
+}
 
 function save() {
   dirty = true;
-  setSaveStatus("saving");
+  cacheLocal();
+  setSaveStatus(navigator.onLine ? "saving" : "offline");
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(flushSave, 300);
+  saveTimer = setTimeout(flushSave, 400);
 }
 
 async function flushSave() {
-  if (saving) return; // the running save will pick up new changes
+  if (saving || !user || !db) return; // a running save picks up new changes
+  if (!navigator.onLine) return setSaveStatus("offline");
+  clearTimeout(retryTimer);
   saving = true;
   while (dirty) {
     dirty = false;
     try {
-      const res = await fetch(API_URL, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state),
-      });
-      if (!res.ok) throw new Error("Server answered " + res.status);
+      let rows;
+      if (remoteVersion === 0) {
+        const res = await db
+          .from("boards")
+          .insert({ user_id: user.id, data: state, version: 1 })
+          .select("version");
+        if (res.error) throw res.error;
+        rows = res.data;
+      } else {
+        const res = await db
+          .from("boards")
+          .update({ data: state, version: remoteVersion + 1 })
+          .eq("user_id", user.id)
+          .eq("version", remoteVersion)
+          .select("version");
+        if (res.error) throw res.error;
+        rows = res.data;
+      }
+      if (!rows.length) throw { conflict: true };
+      remoteVersion = rows[0].version;
+      cacheLocal();
     } catch (e) {
+      saving = false;
+      if (e.conflict || e.code === "23505") {
+        // Someone else (another device) saved first: their board wins
+        await refreshFromRemote(true);
+        toast("Your board changed on another device, so it was reloaded. Your last change wasn't saved.");
+        return;
+      }
       console.error("Save failed", e);
       dirty = true;
-      saving = false;
-      setSaveStatus("error");
-      return; // next change will try again
+      cacheLocal();
+      setSaveStatus(navigator.onLine ? "error" : "offline");
+      retryTimer = setTimeout(flushSave, 15000); // try again in a bit
+      return;
     }
   }
   saving = false;
@@ -114,24 +157,165 @@ async function flushSave() {
 function setSaveStatus(status) {
   const el = document.getElementById("saveStatus");
   if (!el) return;
+  const phone = isPhone();
+  const text = {
+    saving: "Saving…",
+    saved: "Saved",
+    offline: phone ? "Offline" : "Offline: saved on this device",
+    error: phone ? "Not saved" : "Not saved: will retry",
+  };
   el.className = "save-status " + status;
-  el.textContent =
-    status === "saving"
-      ? "Saving…"
-      : status === "saved"
-      ? "Saved"
-      : isPhone()
-      ? "Not saved"
-      : "Not saved: is server.py running?";
+  el.textContent = text[status] || "";
 }
 
-// Warn before closing the tab if something hasn't been written yet
-window.addEventListener("beforeunload", (e) => {
-  if (dirty || saving) {
-    e.preventDefault();
-    e.returnValue = "";
+// The board as it is in Supabase, or null if there isn't one yet
+async function fetchRemote() {
+  const { data, error } = await db
+    .from("boards")
+    .select("data, version")
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (error) throw error;
+  return data && isValidBoard(data.data) ? data : null;
+}
+
+function applyRemote(remote) {
+  state = remote.data;
+  if (!state.sheets.some((s) => s.id === state.currentSheetId)) state.currentSheetId = state.sheets[0].id;
+  remoteVersion = remote.version;
+  dirty = false;
+  selectedId = editingId = actionIdeaId = null;
+  cacheLocal();
+  setSaveStatus("saved");
+  render();
+}
+
+// Load the latest board, unless you're in the middle of something (force skips that check)
+async function refreshFromRemote(force = false) {
+  if (!user || !db || !navigator.onLine) return;
+  if (!force && (dirty || saving || editingId || renamingSheetId)) return;
+  try {
+    const remote = await fetchRemote();
+    if (remote && (force || remote.version !== remoteVersion)) applyRemote(remote);
+  } catch (e) {
+    console.error("Refresh failed", e);
   }
-});
+}
+
+// First sign-in on this Mac: copy the ideas from the old data/board.json
+async function importOldBoard() {
+  if (!["localhost", "127.0.0.1"].includes(location.hostname)) return null;
+  try {
+    const res = await fetch("/api/board", { cache: "no-store" });
+    const data = res.ok ? await res.json() : null;
+    if (!isValidBoard(data)) return null;
+    if (!data.sheets.some((s) => s.id === data.currentSheetId)) data.currentSheetId = data.sheets[0].id;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+// Show the board for the signed-in person: this device's copy first, then the latest from Supabase
+async function startBoard() {
+  showSignIn(false);
+  const cached = readLocal();
+  const mine = cached && cached.userId === user.id ? cached : null;
+  if (mine) {
+    state = mine.board;
+    remoteVersion = mine.version;
+    dirty = mine.pending;
+    render();
+  } else {
+    state = null;
+    showMessage("Loading your board…");
+  }
+
+  if (!navigator.onLine) {
+    setSaveStatus("offline");
+    if (!state) showMessage("You're offline. Connect once to load your board on this device.", true);
+    return;
+  }
+
+  try {
+    const remote = await fetchRemote();
+    if (!remote) {
+      // Nothing in Supabase yet
+      let imported = null;
+      if (!state) imported = await importOldBoard();
+      state = state || imported || freshState();
+      remoteVersion = 0;
+      render();
+      save();
+      if (imported) toast(`Copied ${imported.ideas.length} ideas from board.json`);
+    } else if (mine && mine.pending && remote.version === mine.version) {
+      flushSave(); // changes made offline, on top of the latest board: send them
+    } else {
+      if (mine && mine.pending) toast("Your board changed on another device, so changes made offline here weren't saved.");
+      applyRemote(remote);
+    }
+  } catch (e) {
+    console.error(e);
+    if (!state) showMessage("Couldn't load your board. Check your connection and reload the page.", true);
+    setSaveStatus("error");
+  }
+}
+
+function showMessage(text, isError = false) {
+  const rows = $("rows");
+  rows.innerHTML = "";
+  rows.append(el("div", { className: "empty" + (isError ? " error" : ""), textContent: text }));
+}
+
+// ---------- Sign-in ----------
+// Email and password, for the account you created in Supabase (Authentication → Users).
+
+function showSignIn(show = true) {
+  $("signIn").hidden = !show;
+  $("signInError").textContent = "";
+  $("passwordInput").value = "";
+  if (show) requestAnimationFrame(() => ($("emailInput").value ? $("passwordInput") : $("emailInput")).focus());
+}
+
+async function signIn(e) {
+  e.preventDefault();
+  const email = $("emailInput").value.trim();
+  const password = $("passwordInput").value;
+  if (!email || !password) return ($("signInError").textContent = "Enter your email and password.");
+  const btn = $("signInBtn");
+  btn.disabled = true;
+  btn.textContent = "Signing in…";
+  const { error } = await db.auth.signInWithPassword({ email, password });
+  btn.disabled = false;
+  btn.textContent = "Sign in";
+  if (error) {
+    $("signInError").textContent = navigator.onLine
+      ? "That email and password didn't match. Try again."
+      : "You're offline. Connect to sign in.";
+    return;
+  }
+  // onAuthStateChange takes it from here
+}
+
+async function signOut() {
+  if (dirty && !confirm("Some changes haven't reached Supabase yet. Sign out anyway and lose them?")) return;
+  await db.auth.signOut();
+}
+
+// clearDevice: also forget this device's copy of the board (when you sign out on purpose)
+function onSignedOut(clearDevice) {
+  user = null;
+  state = null;
+  dirty = false;
+  remoteVersion = 0;
+  sheetsOpen = false;
+  actionIdeaId = null;
+  if (clearDevice) localStorage.removeItem(LOCAL_KEY);
+  $("rows").innerHTML = "";
+  $("tabs").innerHTML = "";
+  setSaveStatus("");
+  showSignIn(true);
+}
 
 // ---------- Helpers ----------
 
@@ -808,11 +992,17 @@ function renderSheetsScreen() {
     list.append(row);
   });
   root.append(list);
+
+  const signOutLink = el("button", { className: "link-btn", textContent: "Sign out" });
+  signOutLink.addEventListener("click", signOut);
   root.append(
-    el("div", {
-      className: "ss-note",
-      textContent: "Tap a sheet to rename, recolor or delete it. Drag ⠿ to reorder.",
-    })
+    el("div", { className: "ss-note" }, [
+      "Tap a sheet to rename, recolor or delete it. Drag ⠿ to reorder.",
+      el("div", { className: "ss-account" }, [
+        el("span", { textContent: user ? "Signed in as " + user.email : "" }),
+        signOutLink,
+      ]),
+    ])
   );
 }
 
@@ -950,29 +1140,62 @@ document.addEventListener("click", () => {
   }
 });
 
+// Sign-in and account
+$("signInForm").addEventListener("submit", signIn);
+$("signOutBtn").addEventListener("click", signOut);
+
+// Back online: send waiting changes, or pick up changes from your other devices
+window.addEventListener("online", () => (dirty ? flushSave() : refreshFromRemote()));
+window.addEventListener("offline", () => setSaveStatus("offline"));
+// Coming back to the app (switching tabs or apps): load what your other devices saved
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshFromRemote();
+  else if (dirty) flushSave();
+});
+
 // ---------- Start ----------
 
-async function init() {
-  try {
-    state = await load();
-    if (!state) {
-      state = freshState();
-      save(); // create data/board.json with the default sheets
-    } else {
-      setSaveStatus("saved");
-    }
-    render();
-  } catch (e) {
-    console.error(e);
-    $("rows").innerHTML = "";
-    $("rows").append(
-      el("div", {
-        className: "empty error",
-        textContent:
-          "Couldn't load your board. Start the app with \"python3 server.py\" (or double-click Start Idea Board.command) and open http://localhost:8000.",
-      })
-    );
+function init() {
+  // Lets the app open without signal and be added to the home screen
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch((e) => console.warn("Offline support unavailable", e));
   }
+
+  if (!window.supabase) {
+    // Supabase's code didn't load: offline before the app was ever opened online
+    const cached = readLocal();
+    if (cached) {
+      state = cached.board;
+      render();
+      setSaveStatus("offline");
+    } else {
+      showMessage("You're offline. Connect once to load your board on this device.", true);
+    }
+    return;
+  }
+
+  db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  db.auth.onAuthStateChange((event, session) => {
+    const next = session ? session.user : null;
+    // setTimeout: Supabase asks not to make other Supabase calls inside this callback
+    if (next && (!user || user.id !== next.id)) {
+      user = next;
+      $("signOutBtn").title = "Signed in as " + user.email;
+      setTimeout(startBoard, 0);
+    } else if (!next && event === "SIGNED_OUT") {
+      setTimeout(() => onSignedOut(true), 0);
+    } else if (!next && event === "INITIAL_SESSION") {
+      const cached = readLocal();
+      if (!navigator.onLine && cached) {
+        // Can't check your sign-in without signal: show this device's copy until you're back online
+        state = cached.board;
+        render();
+        setSaveStatus("offline");
+      } else {
+        setTimeout(() => onSignedOut(false), 0); // not signed in on this device yet
+      }
+    }
+  });
 }
 
 init();

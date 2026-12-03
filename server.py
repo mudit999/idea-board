@@ -1,16 +1,19 @@
 """
-Idea Board server.
+Idea Board local server.
 
-Serves the app and stores all board data in data/board.json.
+Serves the app from the public/ folder so you can test changes on this Mac.
+Your board itself is saved in Supabase, not here.
+
+It also hands the old data/board.json to the app (read-only), so the first
+sign-in on this Mac can copy those ideas into Supabase.
 
 Run:   python3 server.py
-Open:  http://localhost:8000
+Open:  http://localhost:8065
 """
 
 import json
 import os
 import sys
-import tempfile
 import threading
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -19,87 +22,36 @@ HOST = "127.0.0.1"  # only reachable from this computer
 PORT = int(os.environ.get("PORT", 8065))
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(APP_DIR, "data")
-DATA_FILE = os.path.join(DATA_DIR, "board.json")
-MAX_BODY = 10 * 1024 * 1024  # 10 MB
-
-write_lock = threading.Lock()
-
-
-def read_board():
-    """Return the board as a dict, or None if there is no saved board yet."""
-    if not os.path.exists(DATA_FILE):
-        return None
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def write_board(board):
-    """Write the board safely: write a temp file, then swap it in."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with write_lock:
-        fd, tmp = tempfile.mkstemp(dir=DATA_DIR, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(board, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            os.replace(tmp, DATA_FILE)
-        except Exception:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            raise
-
-
-def is_valid_board(board):
-    return (
-        isinstance(board, dict)
-        and isinstance(board.get("sheets"), list)
-        and len(board["sheets"]) > 0
-        and isinstance(board.get("ideas"), list)
-    )
+PUBLIC_DIR = os.path.join(APP_DIR, "public")
+DATA_FILE = os.path.join(APP_DIR, "data", "board.json")
 
 
 class Handler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=APP_DIR, **kwargs)
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".webmanifest": "application/manifest+json",
+        ".js": "text/javascript",
+    }
 
-    # --- API ---
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
     def do_GET(self):
         if self.path == "/api/board":
-            try:
-                board = read_board()
-            except (OSError, json.JSONDecodeError) as e:
-                return self.send_json(500, {"error": f"Could not read data/board.json: {e}"})
-            return self.send_json(200, board)  # null when there's no file yet
-        # Keep the data folder and server code out of the static file server
-        if self.path.startswith(("/data", "/server.py", "/.claude")):
-            return self.send_error(404)
+            return self.send_old_board()
         return super().do_GET()
 
-    def do_PUT(self):
-        if self.path != "/api/board":
-            return self.send_error(404)
-        length = int(self.headers.get("Content-Length", 0))
-        if length <= 0 or length > MAX_BODY:
-            return self.send_json(400, {"error": "Missing or too large body"})
-        try:
-            board = json.loads(self.rfile.read(length))
-        except json.JSONDecodeError:
-            return self.send_json(400, {"error": "Body is not valid JSON"})
-        if not is_valid_board(board):
-            return self.send_json(400, {"error": "Board must have sheets and ideas"})
-        try:
-            write_board(board)
-        except OSError as e:
-            return self.send_json(500, {"error": f"Could not write data/board.json: {e}"})
-        return self.send_json(200, {"ok": True})
-
-    # --- helpers ---
-
-    def send_json(self, status, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
+    def send_old_board(self):
+        """The old data/board.json, or null if there isn't one."""
+        board = None
+        if os.path.exists(DATA_FILE):
+            try:
+                with open(DATA_FILE, "r", encoding="utf-8") as f:
+                    board = json.load(f)
+            except (OSError, json.JSONDecodeError) as e:
+                print(f"Could not read {DATA_FILE}: {e}")
+        body = json.dumps(board).encode("utf-8")
+        self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -126,7 +78,6 @@ def main():
 
     url = f"http://localhost:{PORT}"
     print(f"Idea Board running at {url}")
-    print(f"Data file: {DATA_FILE}")
     print("Press Ctrl+C to stop.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
